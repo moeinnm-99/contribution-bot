@@ -1,20 +1,10 @@
 import os
-import logging
-import datetime
 import random
-import time
-from github import Github
-from github.GithubException import UnknownObjectException
+from github import Auth, Github, GithubException
 from github.InputGitAuthor import InputGitAuthor
-from github.InputGitTreeElement import InputGitTreeElement
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
-
-# توکن از Secrets گیت‌هاب خوانده می‌شود
-GITHUB_TOKEN = os.environ["GH_TOKEN"]
 GITHUB_USERNAME = "moeinnm-99"
 GITHUB_EMAIL = "moeinnm-99@users.noreply.github.com"
-
 REPO_NAMES = [
     "Todo-List",
     "Backtest",
@@ -26,87 +16,52 @@ REPO_NAMES = [
 ]
 TARGET_FILE = "README.md"
 
-g = Github(GITHUB_TOKEN)
-user = g.get_user(GITHUB_USERNAME)
 
-repos = []
-for name in REPO_NAMES:
-    try:
-        repos.append(user.get_repo(name))
-        logging.info(f"Connected to: {name}")
-    except Exception as e:
-        logging.error(f"Cannot access {name}: {e}")
+def append_marker(client, name):
+    repo = client.get_repo(f"{GITHUB_USERNAME}/{name}")
+    branch = repo.default_branch
+    readme = repo.get_contents(TARGET_FILE, ref=branch)
+    if readme.type != "file" or readme.path != TARGET_FILE or readme.encoding != "base64":
+        raise ValueError("Expected a regular README with readable content")
+    original = readme.decoded_content
+    if len(original) != readme.size:
+        raise ValueError("Incomplete README")
+    newline = b"\r\n" if original.endswith(b"\r\n") else b"\n"
+    separator = newline if original and not original.endswith(b"\n") else b""
+    author = InputGitAuthor(GITHUB_USERNAME, GITHUB_EMAIL)
+    repo.update_file(TARGET_FILE, "Append daily A", original + separator + b"A" + newline,
+                     readme.sha, branch=branch, author=author)
+    print(f"Updated {name}/{TARGET_FILE}")
 
-def commit_to_github(repo, file_path, new_content, commit_message, target_datetime):
-    default_branch = repo.default_branch
-    ref = repo.get_git_ref(f"heads/{default_branch}")
-    latest_commit = repo.get_git_commit(ref.object.sha)
-    base_tree = latest_commit.tree
 
-    blob = repo.create_git_blob(new_content, "utf-8")
-    element = InputGitTreeElement(path=file_path, mode="100644", type="blob", sha=blob.sha)
-    new_tree = repo.create_git_tree([element], base_tree)
-
-    date_str = target_datetime.strftime("%Y-%m-%dT%H:%M:%SZ")
-    author = InputGitAuthor(name=GITHUB_USERNAME, email=GITHUB_EMAIL, date=date_str)
-    committer = InputGitAuthor(name=GITHUB_USERNAME, email=GITHUB_EMAIL, date=date_str)
-
-    new_commit = repo.create_git_commit(
-        message=commit_message, tree=new_tree,
-        parents=[latest_commit], author=author, committer=committer
-    )
-    ref.edit(new_commit.sha)
-    return new_commit.sha
-
-def get_initial_file_content(repo, file_path):
-    try:
-        return repo.get_contents(file_path).decoded_content.decode('utf-8')
-    except UnknownObjectException:
-        return ""
-
-def run_bot_for_date(target_date):
-    if not repos:
-        return
-    total_commits = random.randint(5, 12)
-    adds_count = total_commits // 2
-    removes_count = total_commits - adds_count
-    logging.info(f"=== Date: {target_date.date()} | total={total_commits} | add={adds_count} | remove={removes_count} ===")
-
-    actions = ['add'] * adds_count + ['remove'] * removes_count
-    random.shuffle(actions)
-    hours = sorted(random.randint(8, 22) for _ in range(total_commits))
-    repo_states = {}
-
-    for i, action in enumerate(actions):
-        repo = random.choice(repos)
-        repo_name = repo.full_name
-
-        if repo_name not in repo_states:
-            repo_states[repo_name] = get_initial_file_content(repo, TARGET_FILE)
-
-        current_content = repo_states[repo_name]
-
-        if action == 'add':
-            new_content = current_content + "A\n"
-            commit_msg = f"add A ({i+1}/{total_commits})"
-        else:
-            if "A\n" in current_content:
-                new_content = current_content.replace("A\n", "", 1)
-                commit_msg = f"remove A ({i+1}/{total_commits})"
+def main():
+    token = os.getenv("GH_TOKEN")
+    if token:
+        with Github(auth=Auth.Token(token)) as client:
+            try:
+                login = client.get_user().login
+            except GithubException as exc:
+                if exc.status != 401:
+                    raise
             else:
-                new_content = current_content + "A\n"
-                commit_msg = f"add A - fallback ({i+1}/{total_commits})"
-                logging.warning(f"{repo_name}: nothing to remove -> fallback to add")
+                if login.lower() != GITHUB_USERNAME.lower():
+                    raise RuntimeError("Unexpected GH_TOKEN owner")
+                failures = []
+                for name in random.sample(REPO_NAMES, 3):
+                    try:
+                        append_marker(client, name)
+                    except GithubException as exc:
+                        print(f"::error::{name} returned HTTP {exc.status}")
+                        failures.append(name)
+                if failures:
+                    raise RuntimeError(f"Failed repositories: {failures}")
+                return
+    print("::warning::GH_TOKEN missing or rejected. Only contribution-bot will be updated.")
+    if os.getenv("GITHUB_REPOSITORY") != f"{GITHUB_USERNAME}/contribution-bot":
+        raise RuntimeError("Local fallback requires the contribution-bot workflow")
+    with Github(auth=Auth.Token(os.environ["LOCAL_TOKEN"])) as client:
+        append_marker(client, "contribution-bot")
 
-        commit_time = target_date.replace(hour=hours[i], minute=random.randint(0, 59),
-                                          second=random.randint(0, 59), microsecond=0)
-        try:
-            commit_to_github(repo, TARGET_FILE, new_content, commit_msg, commit_time)
-            repo_states[repo_name] = new_content
-            logging.info(f"[{repo_name}] OK -> {commit_msg} @ {commit_time.strftime('%H:%M')}")
-            time.sleep(1)
-        except Exception as e:
-            logging.error(f"[{repo_name}] FAILED -> {e}")
 
-# اجرای بات برای امروز
-run_bot_for_date(datetime.datetime.now())
+if __name__ == "__main__":
+    main()
